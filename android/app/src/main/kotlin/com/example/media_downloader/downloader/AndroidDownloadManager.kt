@@ -151,6 +151,40 @@ object AndroidDownloadManager {
     }
 
     /**
+     * Extracts direct audio stream URL using yt-dlp -g -f bestaudio
+     */
+    fun getStreamUrl(context: Context, url: String, callback: (Result<String>) -> Unit) {
+        scope.launch {
+            if (!ensureInitialized(context)) {
+                mainHandler.post { callback(Result.failure(Exception(initError ?: "YoutubeDL not initialized on Android"))) }
+                return@launch
+            }
+
+            try {
+                val request = YoutubeDLRequest(url).apply {
+                    addOption("-g")
+                    addOption("-f", "bestaudio/best")
+                    addOption("--no-playlist")
+                    addOption("--no-update")
+                    addOption("--no-check-certificates")
+                    addOption("--socket-timeout", "10")
+                    addOption("--retries", "2")
+                }
+                val response = YoutubeDL.getInstance().execute(request)
+                val directUrl = response.out.trim().lines().firstOrNull { it.startsWith("http") }?.trim() ?: ""
+                if (directUrl.isNotBlank()) {
+                    mainHandler.post { callback(Result.success(directUrl)) }
+                } else {
+                    mainHandler.post { callback(Result.failure(Exception("Empty stream URL returned"))) }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "getStreamUrl error", t)
+                mainHandler.post { callback(Result.failure(Exception(t.localizedMessage ?: "Failed to get stream URL"))) }
+            }
+        }
+    }
+
+    /**
      * Fast-fetches playlist items without downloading.
      */
     fun fetchPlaylistMetadata(

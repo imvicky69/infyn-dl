@@ -2,11 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../../core/theme/app_theme.dart';
-import '../../downloader/models/download_format.dart';
-import '../../downloader/models/download_item.dart';
-import '../../downloader/models/download_progress.dart';
-import '../../downloader/services/android_downloader_service.dart';
-import '../../downloader/services/download_history_service.dart';
+import '../../downloader/services/music_download_manager.dart';
 import '../../library/models/music_playlist.dart';
 import '../../library/models/track.dart';
 import '../../library/screens/playlist_detail_screen.dart';
@@ -26,8 +22,6 @@ class NowPlayingScreen extends StatefulWidget {
 
 class _NowPlayingScreenState extends State<NowPlayingScreen> {
   double? _draggedPositionMs;
-  bool _isDownloading = false;
-  double _downloadProgress = 0.0;
 
   String _formatDuration(Duration d) {
     final minutes = d.inMinutes;
@@ -97,7 +91,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                             Text(
                               track.album?.isNotEmpty == true
                                   ? track.album!
-                                  : 'Offline Music Library',
+                                  : (AudioPlayerService.instance.isStreaming
+                                      ? 'Online Stream'
+                                      : 'Offline Music Library'),
                               style: TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w700,
@@ -240,56 +236,73 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                               ),
                             ),
                             const SizedBox(height: 6),
-                            // Sleek Audio Quality & Offline Status badge (NO EMOJIS)
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 8, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: isDark
-                                    ? const Color(0xFF1F1F23)
-                                    : const Color(0xFFF4F4F5),
-                                borderRadius: BorderRadius.circular(6),
-                                border: Border.all(
-                                  color: AppColors.surfaceBorder,
-                                  width: 0.8,
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.offline_pin_rounded,
-                                    size: 13,
-                                    color: AppColors.success,
-                                  ),
-                                  const SizedBox(width: 5),
-                                  Text(
-                                    'OFFLINE READY',
-                                    style: TextStyle(
-                                      fontSize: 9.5,
-                                      fontWeight: FontWeight.w800,
-                                      letterSpacing: 0.6,
-                                      color: AppColors.textPrimary,
+                            // Dynamic badge: STREAMING vs OFFLINE READY
+                            Builder(
+                              builder: (context) {
+                                final isStreaming =
+                                    AudioPlayerService.instance.isStreaming;
+                                return Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: isDark
+                                        ? const Color(0xFF1F1F23)
+                                        : const Color(0xFFF4F4F5),
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(
+                                      color: isStreaming
+                                          ? const Color(0xFF3B82F6)
+                                              .withValues(alpha: 0.5)
+                                          : AppColors.surfaceBorder,
+                                      width: 0.8,
                                     ),
                                   ),
-                                  Text(
-                                    ' • ',
-                                    style: TextStyle(
-                                      fontSize: 10,
-                                      color: AppColors.textMuted,
-                                    ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        isStreaming
+                                            ? Icons.language_rounded
+                                            : Icons.offline_pin_rounded,
+                                        size: 13,
+                                        color: isStreaming
+                                            ? const Color(0xFF3B82F6)
+                                            : AppColors.success,
+                                      ),
+                                      const SizedBox(width: 5),
+                                      Text(
+                                        isStreaming
+                                            ? 'STREAMING'
+                                            : 'OFFLINE READY',
+                                        style: TextStyle(
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.w800,
+                                          letterSpacing: 0.6,
+                                          color: AppColors.textPrimary,
+                                        ),
+                                      ),
+                                      if (!isStreaming) ...[
+                                        Text(
+                                          ' • ',
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            color: AppColors.textMuted,
+                                          ),
+                                        ),
+                                        Text(
+                                          'HIGH QUALITY',
+                                          style: TextStyle(
+                                            fontSize: 9.5,
+                                            fontWeight: FontWeight.w700,
+                                            letterSpacing: 0.4,
+                                            color: AppColors.textSecondary,
+                                          ),
+                                        ),
+                                      ],
+                                    ],
                                   ),
-                                  Text(
-                                    'HIGH QUALITY',
-                                    style: TextStyle(
-                                      fontSize: 9.5,
-                                      fontWeight: FontWeight.w700,
-                                      letterSpacing: 0.4,
-                                      color: AppColors.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
+                                );
+                              },
                             ),
                           ],
                         ),
@@ -325,17 +338,22 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                       ),
                       if (!track.isLocal && track.webUrl != null) ...[
                         const SizedBox(width: 4),
-                        _isDownloading
-                            ? SizedBox(
+                        ListenableBuilder(
+                          listenable: MusicDownloadManager.instance,
+                          builder: (context, _) {
+                            final isDownloading = MusicDownloadManager.instance
+                                .isDownloading(track.id);
+                            final progress = MusicDownloadManager.instance
+                                .getProgress(track.id);
+                            if (isDownloading) {
+                              return SizedBox(
                                 width: 32,
                                 height: 32,
                                 child: Stack(
                                   alignment: Alignment.center,
                                   children: [
                                     CircularProgressIndicator(
-                                      value: _downloadProgress > 0
-                                          ? _downloadProgress
-                                          : null,
+                                      value: progress > 0 ? progress : null,
                                       strokeWidth: 2.5,
                                       color: AppColors.primary,
                                       backgroundColor: AppColors.surfaceBorder,
@@ -344,72 +362,27 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                                         size: 16, color: AppColors.primary),
                                   ],
                                 ),
-                              )
-                            : IconButton(
-                                onPressed: () {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                        content: Text(
-                                            'Downloading "${track.title}"...')),
-                                  );
-                                  setState(() {
-                                    _isDownloading = true;
-                                    _downloadProgress = 0.0;
-                                  });
-                                  AndroidDownloaderService()
-                                      .download(
-                                    url: track.webUrl!,
-                                    format: DownloadFormat.mp3,
-                                  )
-                                      .listen((progress) async {
-                                    if (mounted) {
-                                      setState(() {
-                                        _downloadProgress = progress.progress;
-                                      });
-                                      if (progress.status ==
-                                          DownloadStatus.completed) {
-                                        final downloadItem = DownloadItem(
-                                          id: DateTime.now()
-                                              .millisecondsSinceEpoch
-                                              .toString(),
-                                          title: progress.title ?? track.title,
-                                          url: track.webUrl ?? '',
-                                          filePath:
-                                              progress.outputFilePath ?? '',
-                                          format: DownloadFormat.mp3,
-                                          quality: 'Best (Audio)',
-                                          thumbnailUrl: track.artworkPath,
-                                          timestamp: DateTime.now(),
-                                        );
-                                        await DownloadHistoryService.instance
-                                            .addDownload(downloadItem);
-                                        await MusicScannerService.instance
-                                            .scanMusicDirectory(
-                                                forceRefresh: true);
-                                        if (mounted) {
-                                          setState(() {
-                                            _isDownloading = false;
-                                          });
-                                        }
-                                      } else if (progress.status ==
-                                              DownloadStatus.failed ||
-                                          progress.status ==
-                                              DownloadStatus.cancelled) {
-                                        setState(() {
-                                          _isDownloading = false;
-                                        });
-                                      }
-                                    }
-                                  }, onError: (e) {
-                                    if (mounted) {
-                                      setState(() => _isDownloading = false);
-                                    }
-                                  });
-                                },
-                                icon: Icon(Icons.download_rounded,
-                                    color: AppColors.textSecondary, size: 24),
-                                tooltip: 'Download',
-                              ),
+                              );
+                            }
+                            return IconButton(
+                              onPressed: () {
+                                HapticFeedback.lightImpact();
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                        'Downloading "${track.title}"...'),
+                                    duration: const Duration(seconds: 2),
+                                  ),
+                                );
+                                MusicDownloadManager.instance
+                                    .downloadTrack(track);
+                              },
+                              icon: Icon(Icons.download_rounded,
+                                  color: AppColors.textSecondary, size: 24),
+                              tooltip: 'Download',
+                            );
+                          },
+                        ),
                       ],
                     ],
                   ),

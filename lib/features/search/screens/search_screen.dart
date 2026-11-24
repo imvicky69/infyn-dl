@@ -35,6 +35,7 @@ enum SearchFilter { songs, playlists }
 
 class _SearchScreenState extends State<SearchScreen> {
   final TextEditingController _searchController = TextEditingController();
+  Timer? _debounceTimer;
   List<Track> _songResults = [];
   List<SearchPlaylistInfo> _playlistResults = [];
   List<String> _recentSearches = [];
@@ -55,6 +56,7 @@ class _SearchScreenState extends State<SearchScreen> {
         .addListener(_onHistoryChanged);
     MusicScannerService.instance.tracksNotifier.addListener(_onHistoryChanged);
     MusicDownloadManager.instance.addListener(_onHistoryChanged);
+    AudioPlayerService.instance.addListener(_onHistoryChanged);
 
     SearchScreen.externalSearchQuery.addListener(_onExternalQueryChanged);
     if (SearchScreen.externalSearchQuery.value != null &&
@@ -113,14 +115,38 @@ class _SearchScreenState extends State<SearchScreen> {
 
   @override
   void dispose() {
+    _debounceTimer?.cancel();
     _searchController.dispose();
     DownloadHistoryService.instance.changeNotifier
         .removeListener(_onHistoryChanged);
     MusicScannerService.instance.tracksNotifier
         .removeListener(_onHistoryChanged);
     MusicDownloadManager.instance.removeListener(_onHistoryChanged);
+    AudioPlayerService.instance.removeListener(_onHistoryChanged);
     SearchScreen.externalSearchQuery.removeListener(_onExternalQueryChanged);
     super.dispose();
+  }
+
+  void _onSearchQueryChanged(String val) {
+    setState(() {});
+    _debounceTimer?.cancel();
+    final query = val.trim();
+    if (query.isEmpty) {
+      setState(() {
+        _songResults = [];
+        _playlistResults = [];
+        _pastedVideoMetadata = null;
+        _isLoading = false;
+      });
+      return;
+    }
+
+    final isUrl = query.startsWith('http://') || query.startsWith('https://');
+    _debounceTimer = Timer(Duration(milliseconds: isUrl ? 250 : 450), () {
+      if (mounted && _searchController.text.trim() == query) {
+        _performSearch(query);
+      }
+    });
   }
 
   bool _isValidUrl(String input) {
@@ -416,17 +442,33 @@ class _SearchScreenState extends State<SearchScreen> {
   Future<void> _handleSongTap(Track track) async {
     final localTrack = _findLocalTrack(track);
     if (localTrack != null && localTrack.isLocal) {
-      // Already downloaded: play immediately
-      AudioPlayerService.instance.playTrack(
+      HapticFeedback.lightImpact();
+      final player = AudioPlayerService.instance;
+      if (player.currentTrack?.id == localTrack.id) {
+        if (player.isPlaying) {
+          await player.pause();
+        } else {
+          await player.play();
+        }
+        return;
+      }
+
+      await player.playTrack(
         localTrack,
-        queue: MusicScannerService.instance.tracks,
+        queue: [localTrack],
       );
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Playing "${localTrack.title}"'),
-          duration: const Duration(seconds: 2),
-        ),
-      );
+
+      // Concurrently fetch musically related radio tracks
+      final videoId = track.id;
+      try {
+        final related =
+            await YtmSearchService.instance.getRelatedTracks(videoId);
+        if (mounted &&
+            player.currentTrack?.id == localTrack.id &&
+            related.isNotEmpty) {
+          player.setUpcomingQueue(related.take(20).toList());
+        }
+      } catch (_) {}
       return;
     }
 
@@ -442,8 +484,8 @@ class _SearchScreenState extends State<SearchScreen> {
       return;
     }
 
-    // Start download & play
-    await _downloadAndPlayTrack(track);
+    // Not local -> stream immediately
+    await _streamTrack(track);
   }
 
   Future<void> _downloadAndPlayTrack(Track track) async {
@@ -456,6 +498,43 @@ class _SearchScreenState extends State<SearchScreen> {
       track,
       autoPlay: true,
     );
+  }
+
+  /// Streams a track instantly via HTTP — no download, no waiting.
+  /// Starts playing immediately with only this track, and concurrently queues
+  /// genuine musically related radio tracks (Up Next) instead of unrelated search results.
+  Future<void> _streamTrack(Track track) async {
+    HapticFeedback.lightImpact();
+    final player = AudioPlayerService.instance;
+
+    // If already playing this track, toggle play/pause
+    if (player.currentTrack?.id == track.id) {
+      if (player.isPlaying) {
+        await player.pause();
+      } else {
+        await player.play();
+      }
+      return;
+    }
+
+    // 1. Start streaming this track immediately (do NOT dump unrelated search results into queue)
+    await player.streamTrack(
+      track,
+      queue: [track],
+    );
+
+    // 2. Fetch genuine musically related radio tracks in the background
+    final videoId = track.id;
+    try {
+      final related = await YtmSearchService.instance.getRelatedTracks(videoId);
+      if (mounted &&
+          player.currentTrack?.id == videoId &&
+          related.isNotEmpty) {
+        player.setUpcomingQueue(related.take(20).toList());
+      }
+    } catch (e) {
+      debugPrint('SearchScreen: Error fetching related radio tracks: $e');
+    }
   }
 
   /// Downloads all tracks in a playlist in background
@@ -540,9 +619,7 @@ class _SearchScreenState extends State<SearchScreen> {
         title: TextField(
           controller: _searchController,
           autofocus: false,
-          onChanged: (val) {
-            setState(() {});
-          },
+          onChanged: _onSearchQueryChanged,
           decoration: InputDecoration(
             hintText: 'Search YouTube Music...',
             hintStyle: TextStyle(color: AppColors.textMuted),
@@ -552,16 +629,31 @@ class _SearchScreenState extends State<SearchScreen> {
             suffixIcon: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (_isLoading)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: AppColors.primary,
+                      ),
+                    ),
+                  ),
                 if (_searchController.text.isNotEmpty)
                   IconButton(
                     icon: Icon(Icons.clear_rounded,
                         color: AppColors.textSecondary, size: 20),
                     onPressed: () {
+                      _debounceTimer?.cancel();
                       _searchController.clear();
                       setState(() {
                         _pastedVideoMetadata = null;
+                        _songResults = [];
+                        _playlistResults = [];
+                        _isLoading = false;
                       });
-                      _performSearch('');
                     },
                   )
                 else
@@ -575,7 +667,10 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
           ),
           style: TextStyle(color: AppColors.textPrimary, fontSize: 16),
-          onSubmitted: _performSearch,
+          onSubmitted: (val) {
+            _debounceTimer?.cancel();
+            _performSearch(val);
+          },
         ),
       ),
       body: Column(
@@ -876,7 +971,7 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
             const SizedBox(height: 16),
             Text(
-              'Search & Download Music',
+              'Search & Stream or Download Music',
               style: TextStyle(
                 fontSize: 16,
                 fontWeight: FontWeight.w800,
@@ -885,7 +980,7 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
             const SizedBox(height: 6),
             Text(
-              'Search for songs, playlists, or albums to download & play',
+              '▶ Play to stream instantly • ⬇ Download to save for offline',
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 13,
@@ -1146,27 +1241,55 @@ class _SearchScreenState extends State<SearchScreen> {
     final progress = MusicDownloadManager.instance.getProgress(track.id);
     final percentage = MusicDownloadManager.instance.getPercentage(track.id);
 
+    final player = AudioPlayerService.instance;
+    final isCurrent = player.currentTrack?.id == track.id ||
+        (localTrack != null && player.currentTrack?.id == localTrack.id);
+    final isPlayingThis = isCurrent && player.isPlaying;
+
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      leading: ClipRRect(
-        borderRadius: BorderRadius.circular(8),
-        child: track.hasArtwork
-            ? Image.network(
-                track.artworkPath!,
-                width: 50,
-                height: 50,
-                fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => _buildFallbackArt(),
-              )
-            : _buildFallbackArt(),
+      leading: Stack(
+        alignment: Alignment.center,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: track.hasArtwork
+                ? Image.network(
+                    track.artworkPath!,
+                    width: 50,
+                    height: 50,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => _buildFallbackArt(),
+                  )
+                : _buildFallbackArt(),
+          ),
+          if (isCurrent)
+            Container(
+              width: 50,
+              height: 50,
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Center(
+                child: Icon(
+                  isPlayingThis
+                      ? Icons.graphic_eq_rounded
+                      : Icons.pause_rounded,
+                  color: AppColors.primary,
+                  size: 22,
+                ),
+              ),
+            ),
+        ],
       ),
       title: Text(
         track.title,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(
-          color: AppColors.textPrimary,
-          fontWeight: FontWeight.w600,
+          color: isCurrent ? AppColors.primary : AppColors.textPrimary,
+          fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w600,
           fontSize: 15,
         ),
       ),
@@ -1177,7 +1300,12 @@ class _SearchScreenState extends State<SearchScreen> {
               track.artist,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
+              style: TextStyle(
+                color: isCurrent
+                    ? AppColors.primary.withValues(alpha: 0.8)
+                    : AppColors.textSecondary,
+                fontSize: 13,
+              ),
             ),
           ),
           if (isDownloading) ...[
@@ -1217,7 +1345,7 @@ class _SearchScreenState extends State<SearchScreen> {
             track.formattedDuration,
             style: TextStyle(color: AppColors.textMuted, fontSize: 12),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 4),
           if (isDownloading)
             SizedBox(
               width: 36,
@@ -1238,29 +1366,83 @@ class _SearchScreenState extends State<SearchScreen> {
                 ],
               ),
             )
-          else if (isDownloaded)
+          else if (isDownloaded) ...[
             IconButton(
               icon: Icon(
-                Icons.play_circle_fill_rounded,
+                isPlayingThis
+                    ? Icons.pause_circle_filled_rounded
+                    : Icons.play_circle_fill_rounded,
                 color: AppColors.primary,
                 size: 28,
               ),
-              tooltip: 'Play downloaded song',
-              onPressed: () => _handleSongTap(track),
-            )
-          else
+              tooltip: isPlayingThis ? 'Pause' : 'Play',
+              onPressed: () {
+                if (isCurrent) {
+                  if (isPlayingThis) {
+                    player.pause();
+                  } else {
+                    player.play();
+                  }
+                } else {
+                  _handleSongTap(track);
+                }
+              },
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+            ),
+          ] else ...[
+            IconButton(
+              icon: Icon(
+                isPlayingThis
+                    ? Icons.pause_circle_filled_rounded
+                    : (isCurrent
+                        ? Icons.play_circle_fill_rounded
+                        : Icons.play_circle_outline_rounded),
+                color: AppColors.primary,
+                size: 26,
+              ),
+              tooltip: isPlayingThis ? 'Pause' : 'Play (stream)',
+              onPressed: () {
+                if (isCurrent) {
+                  if (isPlayingThis) {
+                    player.pause();
+                  } else {
+                    player.play();
+                  }
+                } else {
+                  _streamTrack(track);
+                }
+              },
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+            ),
             IconButton(
               icon: Icon(
                 Icons.download_rounded,
-                color: AppColors.primary,
-                size: 24,
+                color: AppColors.textSecondary,
+                size: 22,
               ),
-              tooltip: 'Download & Play',
+              tooltip: 'Download',
               onPressed: () => _downloadAndPlayTrack(track),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
             ),
+          ],
         ],
       ),
-      onTap: () => _handleSongTap(track),
+      onTap: () {
+        if (isCurrent) {
+          if (isPlayingThis) {
+            player.pause();
+          } else {
+            player.play();
+          }
+        } else if (isDownloaded) {
+          _handleSongTap(track);
+        } else {
+          _streamTrack(track);
+        }
+      },
     );
   }
 

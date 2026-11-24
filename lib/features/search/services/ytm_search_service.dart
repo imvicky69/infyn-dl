@@ -146,6 +146,82 @@ class YtmSearchService {
     }
   }
 
+  /// Fetches musically related tracks (Radio / Up Next) for a given [videoId].
+  /// Calls the YouTube Music Innertube `next` endpoint with the song's Radio playlist ID.
+  Future<List<Track>> getRelatedTracks(String videoId) async {
+    if (videoId.isEmpty) return [];
+
+    try {
+      final body = {
+        'context': _buildContext(),
+        'videoId': videoId,
+        'playlistId': 'RDAMVM$videoId',
+        'isAudioOnly': true,
+      };
+
+      final data = await _post('next', body);
+      if (data == null) return [];
+
+      final tabs = data['contents']
+              ?['singleColumnMusicWatchNextResultsRenderer']
+              ?['tabbedRenderer']?['watchNextTabbedResultsRenderer']?['tabs']
+          as List?;
+      if (tabs == null || tabs.isEmpty) return [];
+
+      final tab0 = tabs[0];
+      final contents = tab0['tabRenderer']?['content']?['musicQueueRenderer']
+              ?['content']?['playlistPanelRenderer']?['contents']
+          as List?;
+      if (contents == null || contents.isEmpty) return [];
+
+      final tracks = <Track>[];
+      for (final item in contents) {
+        final renderer = item['playlistPanelVideoRenderer'];
+        if (renderer == null) continue;
+
+        final id = renderer['videoId'] as String?;
+        if (id == null || id.isEmpty || id == videoId) {
+          // Skip missing or the currently playing song itself
+          continue;
+        }
+
+        final title =
+            renderer['title']?['runs']?[0]?['text'] as String? ?? 'Unknown Title';
+        final artist =
+            renderer['longBylineText']?['runs']?[0]?['text'] as String? ??
+                renderer['shortBylineText']?['runs']?[0]?['text'] as String? ??
+                'Unknown Artist';
+
+        // Extract thumbnail
+        String? artwork;
+        final thumbnails = renderer['thumbnail']?['thumbnails'] as List?;
+        if (thumbnails != null && thumbnails.isNotEmpty) {
+          artwork = thumbnails.last['url'] as String?;
+        }
+
+        // Extract duration
+        String? durStr =
+            renderer['lengthText']?['runs']?[0]?['text'] as String?;
+
+        tracks.add(Track(
+          id: id,
+          title: title,
+          artist: artist,
+          duration: _parseDuration(durStr),
+          artworkPath: artwork,
+          webUrl: 'https://www.youtube.com/watch?v=$id',
+        ));
+      }
+
+      debugPrint(
+          'YtmSearchService: Loaded ${tracks.length} related radio tracks for $videoId');
+      return tracks;
+    } catch (e) {
+      debugPrint('YtmSearchService getRelatedTracks error: $e');
+      return [];
+    }
+  }
+
   /// Searches YouTube Music for playlists & albums.
   /// Returns unified [SearchPlaylistInfo] models.
   Future<List<SearchPlaylistInfo>> searchPlaylists(String query) async {

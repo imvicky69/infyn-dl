@@ -40,7 +40,7 @@ void main() {
 
       // Verify empty state prompt
       expect(
-        find.text('Search for songs, playlists, or albums to download & play'),
+        find.text('▶ Play to stream instantly • ⬇ Download to save for offline'),
         findsOneWidget,
       );
 
@@ -50,7 +50,7 @@ void main() {
 
       // Verify empty state is still rendered properly
       expect(
-        find.text('Search for songs, playlists, or albums to download & play'),
+        find.text('▶ Play to stream instantly • ⬇ Download to save for offline'),
         findsOneWidget,
       );
     });

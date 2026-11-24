@@ -9,6 +9,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../library/models/track.dart';
 import '../../library/services/music_scanner_service.dart';
 import 'recently_played_service.dart';
+import 'streaming_proxy_service.dart';
+import 'streaming_service.dart';
 
 enum PlayerLoopMode { off, all, one }
 
@@ -38,12 +40,18 @@ class AudioPlayerService extends ChangeNotifier {
   bool _isShuffle = false;
   PlayerLoopMode _loopMode = PlayerLoopMode.off;
 
+  /// True when the current track is being streamed via HTTP (not from local file).
+  bool _isStreaming = false;
+
+  /// Guard: true while setAudioSource/setAudioSources is in progress.
+  bool _isLoadingSource = false;
+
   StreamSubscription<PlayerState>? _playerStateSubscription;
   StreamSubscription<Duration>? _positionSubscription;
   StreamSubscription<Duration?>? _durationSubscription;
   StreamSubscription<double>? _volumeSubscription;
+  StreamSubscription<int?>? _currentIndexSubscription;
 
-  // Persistence debounce timer
   Timer? _persistDebounce;
 
   // Getters
@@ -54,6 +62,7 @@ class AudioPlayerService extends ChangeNotifier {
     _currentTrack = track;
     notifyListeners();
   }
+
   List<Track> get queue => List.unmodifiable(_queue);
   int get currentIndex => _currentIndex;
   Duration get position => _position;
@@ -67,6 +76,7 @@ class AudioPlayerService extends ChangeNotifier {
   bool get hasNext =>
       _queue.isNotEmpty &&
       (_currentIndex < _queue.length - 1 || _loopMode == PlayerLoopMode.all);
+  bool get isStreaming => _isStreaming;
 
   void _initPlayer() {
     try {
@@ -80,7 +90,16 @@ class AudioPlayerService extends ChangeNotifier {
             state.processingState == ProcessingState.loading;
 
         if (state.processingState == ProcessingState.completed) {
-          _handleTrackCompleted();
+          if (!_isLoadingSource) {
+            final isNearEnd = _duration > Duration.zero &&
+                _position >= _duration - const Duration(seconds: 4);
+            if (isNearEnd) {
+              _handleTrackCompleted();
+            } else {
+              debugPrint(
+                  'AudioPlayerService: Ignoring premature completed (pos: $_position, dur: $_duration)');
+            }
+          }
         }
 
         if (wasPlaying != _isPlaying || _isBuffering) {
@@ -114,14 +133,29 @@ class AudioPlayerService extends ChangeNotifier {
         notifyListeners();
       });
 
-      // Restore last state after player is ready
+      _currentIndexSubscription = player.currentIndexStream.listen((index) {
+        if (index != null && index >= 0 && index < _queue.length) {
+          if (_currentIndex != index || _currentTrack?.id != _queue[index].id) {
+            _currentIndex = index;
+            _currentTrack = _queue[index];
+            _isStreaming = !_currentTrack!.isLocal;
+            _duration = _currentTrack!.duration ?? Duration.zero;
+            _position = Duration.zero;
+            RecentlyPlayedService.instance.addTrack(_currentTrack!);
+            notifyListeners();
+            _scheduleStatePersist();
+            _preResolveUpcoming();
+          }
+        }
+      });
+
       _restoreLastState();
     } catch (e) {
       debugPrint('AudioPlayerService initialization error: $e');
     }
   }
 
-  // ── State persistence ────────────────────────────────────────────────────────
+  // ── State persistence ────────────────────────────────────────────────────
 
   static const String _kLastTrackJson = 'player_last_track_json';
   static const String _kLastQueueJson = 'player_last_queue_json';
@@ -133,6 +167,7 @@ class AudioPlayerService extends ChangeNotifier {
   static const String _kLastIndex = 'player_last_index';
 
   void _scheduleStatePersist() {
+    if (_currentTrack == null) return;
     _persistDebounce?.cancel();
     _persistDebounce = Timer(const Duration(seconds: 3), _persistState);
   }
@@ -177,7 +212,6 @@ class AudioPlayerService extends ChangeNotifier {
       final loopIndex = prefs.getInt(_kLastLoop) ?? 0;
       final savedIndex = prefs.getInt(_kLastIndex) ?? 0;
 
-      // Restore queue from JSON if available
       List<Track> restoredQueue = [];
       final queueJsonStr = prefs.getString(_kLastQueueJson);
       if (queueJsonStr != null && queueJsonStr.isNotEmpty) {
@@ -190,7 +224,6 @@ class AudioPlayerService extends ChangeNotifier {
         } catch (_) {}
       }
 
-      // Fallback for legacy installs
       if (restoredTrack == null) {
         final lastTrackId = prefs.getString(_kLastTrackId);
         if (lastTrackId == null) return;
@@ -216,18 +249,20 @@ class AudioPlayerService extends ChangeNotifier {
         _currentIndex = 0;
       }
 
-      // Load local audio file into player without auto-playing
+      // Restore local tracks only — streaming tracks need fresh CDN URL
       if (restoredTrack.isLocal &&
           restoredTrack.filePath != null &&
           File(restoredTrack.filePath!).existsSync()) {
         try {
+          _isLoadingSource = true;
           await _player?.setFilePath(restoredTrack.filePath!);
           if (positionMs > 0) {
             await _player?.seek(Duration(milliseconds: positionMs));
           }
         } catch (e) {
-          debugPrint(
-              'AudioPlayerService: Error setting restored file path: $e');
+          debugPrint('AudioPlayerService: Error restoring file path: $e');
+        } finally {
+          _isLoadingSource = false;
         }
       }
 
@@ -237,81 +272,243 @@ class AudioPlayerService extends ChangeNotifier {
     }
   }
 
-  // ── Playback ─────────────────────────────────────────────────────────────────
+  // ── Source Builder ──────────────────────────────────────────────────────
 
-  /// Plays a track and optionally updates the playback queue.
+  MediaItem _buildMediaItem(Track track) {
+    Uri? artUri;
+    if (track.artworkPath != null && track.artworkPath!.isNotEmpty) {
+      artUri = track.artworkPath!.startsWith('http')
+          ? Uri.tryParse(track.artworkPath!)
+          : Uri.file(track.artworkPath!);
+    }
+    return MediaItem(
+      id: track.id,
+      title: track.title,
+      artist: track.artist,
+      artUri: artUri,
+      duration: track.duration,
+    );
+  }
+
+  AudioSource _buildAudioSource(Track track) {
+    final tag = _buildMediaItem(track);
+    if (track.isLocal && track.filePath != null && track.filePath!.isNotEmpty) {
+      return AudioSource.file(track.filePath!, tag: tag);
+    } else {
+      final proxyUrl =
+          StreamingProxyService.instance.getStreamUrlForTrackId(track.id);
+      return AudioSource.uri(Uri.parse(proxyUrl), tag: tag);
+    }
+  }
+
+  // ── Playback ─────────────────────────────────────────────────────────────
+
+  void _setupQueue(Track track, List<Track>? queue) {
+    if (queue != null && queue.isNotEmpty) {
+      _originalQueue = List<Track>.from(queue);
+      if (_isShuffle) {
+        _queue = _createShuffledQueue(_originalQueue, track);
+      } else {
+        _queue = List<Track>.from(_originalQueue);
+      }
+    } else if (_queue.isEmpty || !_queue.contains(track)) {
+      _originalQueue = [track];
+      _queue = [track];
+    }
+    _currentIndex = _queue.indexOf(track);
+    if (_currentIndex == -1) {
+      _queue.insert(0, track);
+      _currentIndex = 0;
+    }
+  }
+
+  /// Plays a local track file and optionally updates the playback queue.
   Future<void> playTrack(Track track, {List<Track>? queue}) async {
     try {
-      // Record to persistent recently played history
       RecentlyPlayedService.instance.addTrack(track);
-      if (queue != null && queue.isNotEmpty) {
-        _originalQueue = List<Track>.from(queue);
-        if (_isShuffle) {
-          _queue = _createShuffledQueue(_originalQueue, track);
-        } else {
-          _queue = List<Track>.from(_originalQueue);
-        }
-      } else if (_queue.isEmpty || !_queue.contains(track)) {
-        _originalQueue = [track];
-        _queue = [track];
-      }
-
-      _currentIndex = _queue.indexOf(track);
-      if (_currentIndex == -1) {
-        _queue.insert(0, track);
-        _currentIndex = 0;
-      }
+      _setupQueue(track, queue);
 
       _currentTrack = track;
       _position = Duration.zero;
       _duration = track.duration ?? Duration.zero;
+      _isStreaming = !track.isLocal;
       notifyListeners();
 
+      if (!track.isLocal) {
+        await streamTrack(track, queue: queue);
+        return;
+      }
+
+      await StreamingProxyService.instance.ensureStarted();
+
+      final sources = _queue.map(_buildAudioSource).toList();
+      _isLoadingSource = true;
       try {
-        if (track.isLocal && track.filePath != null) {
-          final fileUri = Uri.file(track.filePath!);
-          Uri? artUri;
-          if (track.artworkPath != null && track.artworkPath!.isNotEmpty) {
-            artUri = track.artworkPath!.startsWith('http')
-                ? Uri.tryParse(track.artworkPath!)
-                : Uri.file(track.artworkPath!);
-          }
-          await _player?.setAudioSource(
-            AudioSource.uri(
-              fileUri,
-              tag: MediaItem(
-                id: track.id,
-                title: track.title,
-                artist: track.artist,
-                artUri: artUri,
-              ),
-            ),
+        await _player?.setAudioSources(
+          sources,
+          initialIndex: _currentIndex,
+          preload: false,
+        );
+      } finally {
+        _isLoadingSource = false;
+      }
+
+      final loadedDuration = _player?.duration;
+      if (loadedDuration != null && loadedDuration > Duration.zero) {
+        _duration = loadedDuration;
+        _currentTrack = _currentTrack?.copyWith(duration: loadedDuration);
+      }
+
+      await _player?.play();
+      await _persistState();
+    } catch (e) {
+      debugPrint('Error playing track "${track.title}": $e');
+      _isBuffering = false;
+      notifyListeners();
+    }
+  }
+
+  /// Streams a track via the loopback proxy for YouTube CDN compatibility.
+  Future<void> streamTrack(
+    Track track, {
+    List<Track>? queue,
+    bool isRetry = false,
+  }) async {
+    try {
+      if (track.isLocal) {
+        await playTrack(track, queue: queue);
+        return;
+      }
+
+      RecentlyPlayedService.instance.addTrack(track);
+      _setupQueue(track, queue);
+
+      _currentTrack = track;
+      _position = Duration.zero;
+      _duration = track.duration ?? Duration.zero;
+      _isStreaming = true;
+      _isBuffering = true;
+      notifyListeners();
+
+      // Ensure proxy is running and pre-resolve the stream URL
+      await StreamingProxyService.instance.ensureStarted();
+      final videoId = track.id;
+
+      // Pre-resolve the CDN URL so it's cached when the proxy handles requests
+      final streamInfo =
+          await StreamingService.instance.resolveStreamInfo(videoId);
+      if (streamInfo == null) {
+        debugPrint(
+            'AudioPlayerService: streamInfo null for "${track.title}", aborting.');
+        _isStreaming = false;
+        _isBuffering = false;
+        notifyListeners();
+        return;
+      }
+
+      final sources = _queue.map(_buildAudioSource).toList();
+      try {
+        _isLoadingSource = true;
+        try {
+          await _player?.setAudioSources(
+            sources,
+            initialIndex: _currentIndex,
+            preload: false,
           );
-        } else {
-          debugPrint(
-              'AudioPlayerService: Cannot play track "${track.title}" without a local file.');
-          return;
+        } finally {
+          _isLoadingSource = false;
         }
 
         final loadedDuration = _player?.duration;
-        if (loadedDuration != null) {
+        if (loadedDuration != null && loadedDuration > Duration.zero) {
           _duration = loadedDuration;
           _currentTrack = _currentTrack?.copyWith(duration: loadedDuration);
         }
 
         await _player?.play();
         await _persistState();
+        _preResolveUpcoming();
       } catch (e) {
-        debugPrint('Error playing track: $e');
+        debugPrint('AudioPlayerService: streamTrack playback error: $e');
+        StreamingService.instance.invalidate(videoId);
+        if (!isRetry) {
+          debugPrint(
+              'AudioPlayerService: Retrying streamTrack with fresh URL...');
+          await streamTrack(track, queue: queue, isRetry: true);
+          return;
+        }
+        _isStreaming = false;
         _isBuffering = false;
         notifyListeners();
       }
     } catch (e) {
-      debugPrint('Error playing track "${track.title}": $e');
+      debugPrint(
+          'AudioPlayerService: streamTrack error "${track.title}": $e');
+      _isStreaming = false;
+      _isBuffering = false;
+      notifyListeners();
     }
   }
 
-  /// Reorders a track in the queue. Called by ReorderableListView drag.
+  static const int _preResolveCount = 2;
+
+  void _preResolveUpcoming() {
+    if (_queue.isEmpty || _currentIndex < 0) return;
+    final upcoming = <Track>[];
+    for (var i = _currentIndex + 1;
+        i < _queue.length && upcoming.length < _preResolveCount;
+        i++) {
+      if (!_queue[i].isLocal) upcoming.add(_queue[i]);
+    }
+    if (upcoming.isNotEmpty) {
+      StreamingService.instance.preResolveQueue(upcoming,
+          count: _preResolveCount);
+    }
+  }
+
+  /// Sets or updates the upcoming queue behind the currently playing track.
+  Future<void> setUpcomingQueue(List<Track> upcomingTracks) async {
+    if (upcomingTracks.isEmpty) return;
+    final cappedUpcoming = upcomingTracks.take(25).toList();
+    if (_currentTrack == null) {
+      _originalQueue = List<Track>.from(cappedUpcoming);
+      _queue = List<Track>.from(cappedUpcoming);
+      _currentIndex = 0;
+      notifyListeners();
+      return;
+    }
+
+    final filteredUpcoming =
+        cappedUpcoming.where((t) => t.id != _currentTrack!.id).toList();
+    if (filteredUpcoming.isEmpty) return;
+
+    final history = _currentIndex >= 0 && _currentIndex < _queue.length
+        ? _queue.sublist(0, _currentIndex + 1)
+        : [_currentTrack!];
+    _queue = [...history, ...filteredUpcoming];
+    _originalQueue = List<Track>.from(_queue);
+    notifyListeners();
+    _preResolveUpcoming();
+
+    // Update player sources seamlessly so hasNext/hasPrevious update in notifications
+    try {
+      final sources = _queue.map(_buildAudioSource).toList();
+      _isLoadingSource = true;
+      try {
+        await _player?.setAudioSources(
+          sources,
+          initialIndex: _currentIndex,
+          initialPosition: _position,
+          preload: false,
+        );
+      } finally {
+        _isLoadingSource = false;
+      }
+    } catch (e) {
+      debugPrint('AudioPlayerService: Error updating queue sources: $e');
+    }
+  }
+
   void reorderQueue(int oldIndex, int newIndex) {
     if (oldIndex == newIndex) return;
     if (newIndex > oldIndex) newIndex--;
@@ -319,7 +516,6 @@ class AudioPlayerService extends ChangeNotifier {
     final track = _queue.removeAt(oldIndex);
     _queue.insert(newIndex, track);
 
-    // Update current index to follow the currently playing track
     if (_currentTrack != null) {
       _currentIndex = _queue.indexOf(_currentTrack!);
     }
@@ -328,9 +524,8 @@ class AudioPlayerService extends ChangeNotifier {
     _persistState();
   }
 
-  /// Removes a track from the queue (cannot remove currently playing track).
   void removeFromQueue(int index) {
-    if (index == _currentIndex) return; // can't remove current
+    if (index == _currentIndex) return;
     if (index < 0 || index >= _queue.length) return;
     _queue.removeAt(index);
     if (index < _currentIndex) {
@@ -340,7 +535,6 @@ class AudioPlayerService extends ChangeNotifier {
     _persistState();
   }
 
-  /// Toggles play/pause.
   Future<void> togglePlayPause() async {
     if (_currentTrack == null) return;
     if (_isPlaying) {
@@ -376,7 +570,6 @@ class AudioPlayerService extends ChangeNotifier {
     await _player?.seek(clamped);
   }
 
-  /// Skips to next track in queue.
   Future<void> skipToNext() async {
     if (_queue.isEmpty) return;
 
@@ -386,19 +579,37 @@ class AudioPlayerService extends ChangeNotifier {
       return;
     }
 
+    if (_player != null && _player!.hasNext) {
+      await _player!.seekToNext();
+      await _player!.play();
+      return;
+    }
+
     if (_currentIndex < _queue.length - 1) {
       final nextTrack = _queue[_currentIndex + 1];
-      await playTrack(nextTrack);
+      if (nextTrack.isLocal) {
+        await playTrack(nextTrack);
+      } else {
+        await streamTrack(nextTrack);
+      }
     } else if (_loopMode == PlayerLoopMode.all) {
-      final firstTrack = _queue.first;
-      await playTrack(firstTrack);
+      if (_player != null && _player!.audioSources.isNotEmpty) {
+        await _player!.seek(Duration.zero, index: 0);
+        await _player!.play();
+      } else {
+        final firstTrack = _queue.first;
+        if (firstTrack.isLocal) {
+          await playTrack(firstTrack);
+        } else {
+          await streamTrack(firstTrack);
+        }
+      }
     } else {
       await pause();
       await seek(Duration.zero);
     }
   }
 
-  /// Skips to previous track in queue or restarts current track if >3s.
   Future<void> skipToPrevious() async {
     if (_queue.isEmpty) return;
 
@@ -407,18 +618,36 @@ class AudioPlayerService extends ChangeNotifier {
       return;
     }
 
+    if (_player != null && _player!.hasPrevious) {
+      await _player!.seekToPrevious();
+      await _player!.play();
+      return;
+    }
+
     if (_currentIndex > 0) {
       final prevTrack = _queue[_currentIndex - 1];
-      await playTrack(prevTrack);
+      if (prevTrack.isLocal) {
+        await playTrack(prevTrack);
+      } else {
+        await streamTrack(prevTrack);
+      }
     } else if (_loopMode == PlayerLoopMode.all) {
-      final lastTrack = _queue.last;
-      await playTrack(lastTrack);
+      if (_player != null && _player!.audioSources.isNotEmpty) {
+        await _player!.seek(Duration.zero, index: _queue.length - 1);
+        await _player!.play();
+      } else {
+        final lastTrack = _queue.last;
+        if (lastTrack.isLocal) {
+          await playTrack(lastTrack);
+        } else {
+          await streamTrack(lastTrack);
+        }
+      }
     } else {
       await seek(Duration.zero);
     }
   }
 
-  /// Sets player volume between 0.0 and 1.0.
   Future<void> setVolume(double volume) async {
     final clamped = volume.clamp(0.0, 1.0);
     _volume = clamped;
@@ -426,7 +655,6 @@ class AudioPlayerService extends ChangeNotifier {
     await _player?.setVolume(clamped);
   }
 
-  /// Toggles shuffle mode.
   void toggleShuffle() {
     _isShuffle = !_isShuffle;
     if (_isShuffle && _currentTrack != null) {
@@ -448,7 +676,6 @@ class AudioPlayerService extends ChangeNotifier {
     return [current, ...remaining];
   }
 
-  /// Cycles loop mode: off -> all -> one -> off.
   void toggleLoopMode() {
     switch (_loopMode) {
       case PlayerLoopMode.off:
@@ -472,7 +699,29 @@ class AudioPlayerService extends ChangeNotifier {
       seek(Duration.zero);
       play();
     } else {
-      skipToNext();
+      _skipToNextWithStreaming();
+    }
+  }
+
+  Future<void> _skipToNextWithStreaming() async {
+    if (_queue.isEmpty) return;
+    if (_currentIndex < _queue.length - 1) {
+      final nextTrack = _queue[_currentIndex + 1];
+      if (nextTrack.isLocal) {
+        await playTrack(nextTrack);
+      } else {
+        await streamTrack(nextTrack);
+      }
+    } else if (_loopMode == PlayerLoopMode.all) {
+      final firstTrack = _queue.first;
+      if (firstTrack.isLocal) {
+        await playTrack(firstTrack);
+      } else {
+        await streamTrack(firstTrack);
+      }
+    } else {
+      await pause();
+      await seek(Duration.zero);
     }
   }
 
@@ -482,6 +731,7 @@ class AudioPlayerService extends ChangeNotifier {
     _position = Duration.zero;
     _duration = Duration.zero;
     _isPlaying = false;
+    _isStreaming = false;
     notifyListeners();
   }
 
@@ -492,6 +742,7 @@ class AudioPlayerService extends ChangeNotifier {
     _positionSubscription?.cancel();
     _durationSubscription?.cancel();
     _volumeSubscription?.cancel();
+    _currentIndexSubscription?.cancel();
     _player?.dispose();
     super.dispose();
   }

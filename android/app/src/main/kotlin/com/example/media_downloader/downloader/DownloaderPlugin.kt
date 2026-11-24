@@ -225,6 +225,22 @@ class DownloaderPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
                     )
                 }
             }
+            "getStreamUrl" -> {
+                val url = call.argument<String>("url")
+                if (url.isNullOrBlank()) {
+                    result.error("INVALID_ARGUMENT", "URL must not be empty", null)
+                    return
+                }
+
+                AndroidDownloadManager.getStreamUrl(ctx, url) { res ->
+                    res.fold(
+                        onSuccess = { streamUrl -> result.success(streamUrl) },
+                        onFailure = { error ->
+                            result.error("STREAM_URL_ERROR", error.localizedMessage ?: "Failed to get stream URL", null)
+                        }
+                    )
+                }
+            }
             "getAudioDurations" -> {
                 val paths = call.argument<List<String>>("filePaths") ?: emptyList()
                 val scope = CoroutineScope(Dispatchers.IO)

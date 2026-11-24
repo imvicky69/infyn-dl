@@ -10,6 +10,7 @@ import '../../downloader/services/music_download_manager.dart';
 import '../../library/models/track.dart';
 import '../../library/services/music_scanner_service.dart';
 import '../../player/services/audio_player_service.dart';
+import '../../player/services/streaming_service.dart';
 import '../../player/widgets/mini_player.dart';
 import '../models/search_playlist_info.dart';
 import '../services/ytm_search_service.dart';
@@ -308,8 +309,55 @@ class _SearchPlaylistDetailScreenState
       playlistName: _effectivePlaylistTitle,
       playlistUrl:
           'https://www.youtube.com/playlist?list=${_playlistInfo.id}',
-      autoPlay: true,
+      autoPlay: false,
     );
+  }
+
+  /// Streams a single track from the playlist instantly.
+  Future<void> _streamTrack(Track track) async {
+    HapticFeedback.lightImpact();
+    final localTrack = _findLocalTrack(track);
+    if (localTrack != null && localTrack.isLocal) {
+      await AudioPlayerService.instance.playTrack(
+        localTrack,
+        queue: MusicScannerService.instance.tracks,
+      );
+      return;
+    }
+    await AudioPlayerService.instance.streamTrack(
+      track,
+      queue: _tracks,
+    );
+    // Pre-fetch next 2 tracks' URLs in background
+    final idx = _tracks.indexOf(track);
+    if (idx >= 0 && idx + 1 < _tracks.length) {
+      StreamingService.instance
+          .preResolveQueue(_tracks.sublist(idx + 1), count: 2);
+    }
+  }
+
+  /// Streams all tracks, starting from the first, queueing the rest.
+  Future<void> _streamAll() async {
+    if (_tracks.isEmpty) return;
+    HapticFeedback.lightImpact();
+    final firstTrack = _tracks.first;
+    final localFirst = _findLocalTrack(firstTrack);
+    if (localFirst != null && localFirst.isLocal) {
+      await AudioPlayerService.instance.playTrack(
+        localFirst,
+        queue: MusicScannerService.instance.tracks,
+      );
+    } else {
+      await AudioPlayerService.instance.streamTrack(
+        firstTrack,
+        queue: _tracks,
+      );
+    }
+    // Pre-fetch next 2 tracks
+    if (_tracks.length > 1) {
+      StreamingService.instance
+          .preResolveQueue(_tracks.sublist(1), count: 2);
+    }
   }
 
   Future<void> _startBatchDownload(
@@ -746,6 +794,32 @@ class _SearchPlaylistDetailScreenState
           // Primary Actions
           Row(
             children: [
+              // Play All button (streams immediately)
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _tracks.isEmpty
+                      ? null
+                      : () {
+                          HapticFeedback.lightImpact();
+                          _streamAll();
+                        },
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.primary,
+                    side: BorderSide(color: AppColors.primary.withValues(alpha: 0.6)),
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                  icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
+                  label: const Text(
+                    'Play All',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              // Download All button
               Expanded(
                 child: FilledButton.icon(
                   onPressed: (_isBatchDownloading || _tracks.isEmpty)
@@ -769,7 +843,7 @@ class _SearchPlaylistDetailScreenState
                   ),
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 8),
               OutlinedButton.icon(
                 onPressed: _tracks.isEmpty
                     ? null
@@ -1024,7 +1098,7 @@ class _SearchPlaylistDetailScreenState
                   track.formattedDuration,
                   style: TextStyle(color: AppColors.textMuted, fontSize: 11),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 4),
                 if (isDownloading)
                   SizedBox(
                     width: 32,
@@ -1035,7 +1109,8 @@ class _SearchPlaylistDetailScreenState
                       color: AppColors.primary,
                     ),
                   )
-                else if (isDownloaded)
+                else if (isDownloaded) ...[
+                  // Already local: one Play button
                   IconButton(
                     icon: Icon(
                       Icons.play_circle_fill_rounded,
@@ -1044,20 +1119,42 @@ class _SearchPlaylistDetailScreenState
                     ),
                     tooltip: 'Play',
                     onPressed: () => _handleTrackTap(track, index),
-                  )
-                else
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 32),
+                  ),
+                ] else ...[
+                  // Not local: ▶ Play (stream) + ⬇ Download
+                  IconButton(
+                    icon: Icon(
+                      Icons.play_circle_outline_rounded,
+                      color: AppColors.primary,
+                      size: 24,
+                    ),
+                    tooltip: 'Play (stream)',
+                    onPressed: () => _streamTrack(track),
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 32),
+                  ),
                   IconButton(
                     icon: Icon(
                       Icons.download_rounded,
-                      color: AppColors.primary,
-                      size: 22,
+                      color: AppColors.textSecondary,
+                      size: 20,
                     ),
-                    tooltip: 'Download & Play',
+                    tooltip: 'Download',
                     onPressed: () => _downloadSingleTrack(track),
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 32),
                   ),
+                ],
               ],
             ),
-      onTap: () => _handleTrackTap(track, index),
+      onTap: () => isDownloaded
+          ? _handleTrackTap(track, index)
+          : _streamTrack(track),
     );
   }
 

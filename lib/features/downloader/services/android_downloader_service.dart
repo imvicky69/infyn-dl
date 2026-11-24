@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../models/download_format.dart';
@@ -243,6 +244,27 @@ class AndroidDownloaderService implements DownloaderService {
       return VideoMetadata.fromJson(jsonMap);
     } catch (e) {
       debugPrint('AndroidDownloaderService.fetchMetadata error: $e');
+      return null;
+    }
+  }
+
+  /// Extracts the direct audio streaming CDN URL using native yt-dlp (-g -f bestaudio).
+  Future<String?> getStreamUrl(String url) async {
+    if (!Platform.isAndroid) return null;
+    var cleanUrl = url.trim();
+    if (!cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
+      cleanUrl = 'https://$cleanUrl';
+    }
+
+    try {
+      final streamUrl = await _methodChannel.invokeMethod<String>(
+        'getStreamUrl',
+        {'url': cleanUrl},
+      );
+      if (streamUrl == null || streamUrl.trim().isEmpty) return null;
+      return streamUrl.trim();
+    } catch (e) {
+      debugPrint('AndroidDownloaderService.getStreamUrl error: $e');
       return null;
     }
   }
